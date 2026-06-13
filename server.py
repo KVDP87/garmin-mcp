@@ -8,6 +8,7 @@ import os
 import json
 import time
 import html
+import errno
 import secrets
 import logging
 from datetime import date, timedelta
@@ -29,13 +30,25 @@ _client: Optional[garminconnect.Garmin] = None
 
 
 def _save_tokens(g: garminconnect.Garmin) -> None:
-    """Persist the current session token to TOKEN_PATH as a single string."""
-    token_dir = os.path.dirname(TOKEN_PATH)
-    if token_dir:
-        os.makedirs(token_dir, exist_ok=True)
-    with open(TOKEN_PATH, "w") as f:
-        f.write(g.client.dumps())
-    log.info("Tokens saved to %s", TOKEN_PATH)
+    """Persist the current session token to TOKEN_PATH as a single string.
+
+    Some platforms mount the token as a read-only secret (e.g. Render's
+    /etc/secrets). The write-back then fails with EROFS, which is harmless — the
+    token was already loaded for this session — so we log and skip rather than
+    crash. Other OSErrors still propagate.
+    """
+    try:
+        token_dir = os.path.dirname(TOKEN_PATH)
+        if token_dir:
+            os.makedirs(token_dir, exist_ok=True)
+        with open(TOKEN_PATH, "w") as f:
+            f.write(g.client.dumps())
+        log.info("Tokens saved to %s", TOKEN_PATH)
+    except OSError as e:
+        if e.errno == errno.EROFS:
+            log.warning("Token path %s is read-only; skipping token write-back", TOKEN_PATH)
+            return
+        raise
 
 
 def get_client() -> garminconnect.Garmin:
