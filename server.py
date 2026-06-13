@@ -105,13 +105,18 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from urllib.parse import urlparse
 
-# Public HTTPS base URL of this server, used as the OAuth issuer. Railway injects
-# RAILWAY_PUBLIC_DOMAIN; PUBLIC_URL overrides it (e.g. for a custom domain).
+# Public HTTPS base URL of this server, used as the OAuth issuer and the allowed
+# Host for DNS-rebinding protection. PUBLIC_URL wins; otherwise fall back to the
+# platform-provided domain (Railway / Render).
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 if not PUBLIC_URL and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
     PUBLIC_URL = f"https://{os.environ['RAILWAY_PUBLIC_DOMAIN']}"
+if not PUBLIC_URL and os.environ.get("RENDER_EXTERNAL_URL"):
+    PUBLIC_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
 
 MCP_AUTH_PASSWORD = os.environ.get("MCP_AUTH_PASSWORD", "")
 OAUTH_STATE_PATH  = os.environ.get("OAUTH_STATE_PATH", "/data/oauth_state.json")
@@ -332,8 +337,9 @@ _auth_settings: Optional[AuthSettings] = None
 if AUTH_ENABLED:
     if not PUBLIC_URL:
         raise RuntimeError(
-            "MCP_AUTH_PASSWORD is set but no PUBLIC_URL / RAILWAY_PUBLIC_DOMAIN is "
-            "available; the OAuth issuer URL cannot be determined."
+            "MCP_AUTH_PASSWORD is set but no public URL is available "
+            "(set PUBLIC_URL, or rely on RAILWAY_PUBLIC_DOMAIN / RENDER_EXTERNAL_URL); "
+            "the OAuth issuer URL cannot be determined."
         )
     oauth_provider = GarminOAuthProvider(OAUTH_STATE_PATH)
     _auth_settings = AuthSettings(
@@ -346,11 +352,36 @@ if AUTH_ENABLED:
 else:
     log.warning("MCP_AUTH_PASSWORD not set — running WITHOUT authentication")
 
+
+def _build_transport_security() -> TransportSecuritySettings:
+    """DNS-rebinding protection allowlist.
+
+    FastMCP auto-enables protection with a localhost-only allowlist because the
+    server is constructed before we switch the bind host to 0.0.0.0. Behind a
+    platform proxy (Railway/Render) the public Host header would then be rejected
+    with 421 Misdirected Request, so we must allow the public domain explicitly.
+    """
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    if PUBLIC_URL:
+        parsed = urlparse(PUBLIC_URL)
+        if parsed.netloc:
+            hosts.append(parsed.netloc)          # e.g. garmin-mcp-23lo.onrender.com
+            hosts.append(f"{parsed.netloc}:*")   # tolerate an explicit port
+            origins.append(f"{parsed.scheme}://{parsed.netloc}")
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+    )
+
+
 mcp = FastMCP(
     "Garmin Connect",
     instructions="Access all Garmin Connect health and fitness data on demand.",
     auth_server_provider=oauth_provider,
     auth=_auth_settings,
+    transport_security=_build_transport_security(),
 )
 
 
