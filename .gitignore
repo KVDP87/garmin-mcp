@@ -1,5 +1,7 @@
 # Garmin auth tokens — secrets, never commit
 garmin_tokens.json
+/data/
+.garminconnect/
 
 # Environment / secrets
 .env
