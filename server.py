@@ -5,6 +5,10 @@ Transport: Streamable HTTP (Railway-compatible)
 """
 
 import os
+import json
+import time
+import html
+import secrets
 import logging
 from datetime import date, timedelta
 from typing import Optional
@@ -78,25 +82,311 @@ def _safe(fn, *args, **kwargs):
         return {"error": str(e)}
 
 
+# ── OAuth 2.1 authorization (MCP authorization spec 2025-06-18) ────────────────
+# claude.ai's custom connector requires the MCP server to act as an OAuth 2.1
+# Authorization Server: discovery, Dynamic Client Registration, a PKCE
+# authorization-code flow, and a bearer-protected /mcp endpoint. The mcp SDK
+# supplies the protocol layer (the /.well-known discovery docs, /register, /token
+# with PKCE S256 verification, and the /mcp bearer gate). We supply the storage
+# and a password gate at /authorize via OAuthAuthorizationServerProvider.
+#
+# Auth is enabled only when MCP_AUTH_PASSWORD is set. Without it the server runs
+# unauthenticated (convenient for local dev), exactly as before.
+
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import AnyHttpUrl
+
+from mcp.server.auth.provider import (
+    AccessToken,
+    AuthorizationCode,
+    AuthorizationParams,
+    RefreshToken,
+    construct_redirect_uri,
+)
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+# Public HTTPS base URL of this server, used as the OAuth issuer. Railway injects
+# RAILWAY_PUBLIC_DOMAIN; PUBLIC_URL overrides it (e.g. for a custom domain).
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+if not PUBLIC_URL and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
+    PUBLIC_URL = f"https://{os.environ['RAILWAY_PUBLIC_DOMAIN']}"
+
+MCP_AUTH_PASSWORD = os.environ.get("MCP_AUTH_PASSWORD", "")
+OAUTH_STATE_PATH  = os.environ.get("OAUTH_STATE_PATH", "/data/oauth_state.json")
+AUTH_ENABLED      = bool(MCP_AUTH_PASSWORD)
+
+AUTH_CODE_TTL     = 300     # authorization code lifetime (seconds)
+ACCESS_TOKEN_TTL  = 3600    # access token lifetime (seconds)
+PENDING_LOGIN_TTL = 600     # password-form session lifetime (seconds)
+
+
+class GarminOAuthProvider:
+    """OAuthAuthorizationServerProvider backed by a JSON file on the /data volume.
+
+    Long-lived state (registered clients, access & refresh tokens) is persisted so
+    claude.ai stays connected across Railway restarts. Authorization codes and
+    pending password-form sessions are short-lived and kept in memory only.
+    """
+
+    def __init__(self, state_path: str):
+        self.state_path = state_path
+        self.clients: dict[str, OAuthClientInformationFull] = {}
+        self.access_tokens: dict[str, AccessToken] = {}
+        self.refresh_tokens: dict[str, RefreshToken] = {}
+        self.auth_codes: dict[str, AuthorizationCode] = {}
+        self.pending: dict[str, dict] = {}
+        self._load()
+
+    # ── persistence ──
+    def _load(self) -> None:
+        if not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path) as f:
+                data = json.load(f)
+            self.clients = {
+                k: OAuthClientInformationFull.model_validate(v)
+                for k, v in data.get("clients", {}).items()
+            }
+            self.access_tokens = {
+                k: AccessToken.model_validate(v)
+                for k, v in data.get("access_tokens", {}).items()
+            }
+            self.refresh_tokens = {
+                k: RefreshToken.model_validate(v)
+                for k, v in data.get("refresh_tokens", {}).items()
+            }
+            log.info("Loaded OAuth state: %d clients, %d access tokens",
+                     len(self.clients), len(self.access_tokens))
+        except Exception as e:
+            log.warning("Could not load OAuth state (%s); starting empty", e)
+
+    def _save(self) -> None:
+        state_dir = os.path.dirname(self.state_path)
+        if state_dir:
+            os.makedirs(state_dir, exist_ok=True)
+        data = {
+            "clients": {k: v.model_dump(mode="json") for k, v in self.clients.items()},
+            "access_tokens": {k: v.model_dump(mode="json") for k, v in self.access_tokens.items()},
+            "refresh_tokens": {k: v.model_dump(mode="json") for k, v in self.refresh_tokens.items()},
+        }
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, self.state_path)  # atomic on POSIX
+
+    # ── Dynamic Client Registration (RFC 7591) ──
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        return self.clients.get(client_id)
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        self.clients[client_info.client_id] = client_info
+        self._save()
+        log.info("Registered OAuth client %s", client_info.client_id)
+
+    # ── Authorization (gated by the /login password form) ──
+    async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        # The SDK has already validated client, redirect_uri, scope and the PKCE
+        # challenge. Stash the request and send the browser to our password form;
+        # the auth code is minted only after the password checks out.
+        login_id = secrets.token_urlsafe(32)
+        self.pending[login_id] = {
+            "client_id": client.client_id,
+            "params": params,
+            "created": time.time(),
+        }
+        return f"{PUBLIC_URL}/login?login_id={login_id}"
+
+    def _pending_valid(self, login_id: str) -> dict | None:
+        entry = self.pending.get(login_id)
+        if not entry:
+            return None
+        if time.time() - entry["created"] > PENDING_LOGIN_TTL:
+            self.pending.pop(login_id, None)
+            return None
+        return entry
+
+    def complete_authorization(self, login_id: str) -> str:
+        """Called by POST /login once the password is verified. Mints an
+        authorization code and returns the client redirect URL (code + state)."""
+        entry = self.pending.pop(login_id)
+        params: AuthorizationParams = entry["params"]
+        code = secrets.token_urlsafe(32)  # > 256 bits of entropy
+        self.auth_codes[code] = AuthorizationCode(
+            code=code,
+            scopes=params.scopes or [],
+            expires_at=time.time() + AUTH_CODE_TTL,
+            client_id=entry["client_id"],
+            code_challenge=params.code_challenge,
+            redirect_uri=params.redirect_uri,
+            redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+            resource=params.resource,
+            subject="garmin-owner",
+        )
+        return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
+
+    # ── Token exchange (SDK verifies PKCE + redirect_uri + expiry first) ──
+    async def load_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: str
+    ) -> AuthorizationCode | None:
+        code = self.auth_codes.get(authorization_code)
+        if code and code.client_id == client.client_id:
+            return code
+        return None
+
+    async def exchange_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
+    ) -> OAuthToken:
+        self.auth_codes.pop(authorization_code.code, None)  # one-time use
+        return self._issue(client.client_id, authorization_code.scopes, authorization_code.subject)
+
+    async def load_refresh_token(
+        self, client: OAuthClientInformationFull, refresh_token: str
+    ) -> RefreshToken | None:
+        rt = self.refresh_tokens.get(refresh_token)
+        if rt and rt.client_id == client.client_id:
+            return rt
+        return None
+
+    async def exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+    ) -> OAuthToken:
+        # Rotate: invalidate the presented refresh token, issue a fresh pair.
+        self.refresh_tokens.pop(refresh_token.token, None)
+        return self._issue(client.client_id, scopes or refresh_token.scopes, refresh_token.subject)
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        at = self.access_tokens.get(token)
+        if not at:
+            return None
+        if at.expires_at and at.expires_at < int(time.time()):
+            self.access_tokens.pop(token, None)
+            self._save()
+            return None
+        return at
+
+    async def revoke_token(self, token) -> None:
+        t = getattr(token, "token", None)
+        if self.access_tokens.pop(t, None) is not None or self.refresh_tokens.pop(t, None) is not None:
+            self._save()
+
+    def _issue(self, client_id: str, scopes: list[str], subject: str | None) -> OAuthToken:
+        scopes = scopes or []
+        access = secrets.token_urlsafe(32)
+        refresh = secrets.token_urlsafe(32)
+        now = int(time.time())
+        self.access_tokens[access] = AccessToken(
+            token=access, client_id=client_id, scopes=scopes,
+            expires_at=now + ACCESS_TOKEN_TTL, subject=subject,
+        )
+        self.refresh_tokens[refresh] = RefreshToken(
+            token=refresh, client_id=client_id, scopes=scopes, subject=subject,
+        )
+        self._save()
+        return OAuthToken(
+            access_token=access,
+            token_type="Bearer",
+            expires_in=ACCESS_TOKEN_TTL,
+            scope=" ".join(scopes) if scopes else None,
+            refresh_token=refresh,
+        )
+
+
+def _login_page(login_id: str, error: str = "") -> str:
+    err_html = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    return f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Garmin MCP — Authorize</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; background:#0b0b0c; color:#eee;
+         display:flex; min-height:100vh; align-items:center; justify-content:center; margin:0; }}
+  form {{ background:#17181b; padding:2rem; border-radius:12px; width:320px;
+          box-shadow:0 10px 40px rgba(0,0,0,.4); }}
+  h1 {{ font-size:1.1rem; margin:0 0 .25rem; }}
+  p  {{ font-size:.85rem; color:#aaa; margin:.25rem 0 1rem; }}
+  .err {{ color:#ff6b6b; }}
+  input {{ width:100%; box-sizing:border-box; padding:.6rem; margin-bottom:1rem;
+           border-radius:8px; border:1px solid #333; background:#0e0f11; color:#eee; }}
+  button {{ width:100%; padding:.6rem; border:0; border-radius:8px;
+            background:#3b82f6; color:#fff; font-weight:600; cursor:pointer; }}
+</style></head><body>
+<form method="post" action="/login">
+  <h1>Garmin MCP</h1>
+  <p>Enter the access password to connect this server.</p>
+  {err_html}
+  <input type="hidden" name="login_id" value="{html.escape(login_id)}">
+  <input type="password" name="password" placeholder="Password" autofocus required>
+  <button type="submit">Authorize</button>
+</form></body></html>"""
+
+
 # ── MCP Server ────────────────────────────────────────────────────────────────
+oauth_provider: Optional[GarminOAuthProvider] = None
+_auth_settings: Optional[AuthSettings] = None
+if AUTH_ENABLED:
+    if not PUBLIC_URL:
+        raise RuntimeError(
+            "MCP_AUTH_PASSWORD is set but no PUBLIC_URL / RAILWAY_PUBLIC_DOMAIN is "
+            "available; the OAuth issuer URL cannot be determined."
+        )
+    oauth_provider = GarminOAuthProvider(OAUTH_STATE_PATH)
+    _auth_settings = AuthSettings(
+        issuer_url=AnyHttpUrl(PUBLIC_URL),
+        resource_server_url=AnyHttpUrl(f"{PUBLIC_URL}/mcp"),
+        client_registration_options=ClientRegistrationOptions(enabled=True),
+        required_scopes=None,
+    )
+    log.info("OAuth enabled; issuer=%s", PUBLIC_URL)
+else:
+    log.warning("MCP_AUTH_PASSWORD not set — running WITHOUT authentication")
+
 mcp = FastMCP(
     "Garmin Connect",
     instructions="Access all Garmin Connect health and fitness data on demand.",
+    auth_server_provider=oauth_provider,
+    auth=_auth_settings,
 )
 
 
 # ── Health check ──────────────────────────────────────────────────────────────
 # Railway's healthcheck does a plain GET and needs a 2xx. The MCP endpoint (/mcp)
 # returns 406 to a plain GET by design, so we expose a dedicated liveness route.
-# Kept intentionally lightweight (no Garmin call) so the container reports healthy
-# even if Garmin login is briefly rate-limited at startup.
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-
-
+# Custom routes are not bearer-gated, so /healthz stays reachable even with auth
+# on, and it makes no Garmin call so the container reports healthy even if Garmin
+# login is briefly rate-limited at startup.
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
+
+
+# ── Password gate for /authorize (registered only when auth is enabled) ────────
+async def login_form(request: Request) -> HTMLResponse:
+    login_id = request.query_params.get("login_id", "")
+    if not oauth_provider or not oauth_provider._pending_valid(login_id):
+        return HTMLResponse("<h1>Invalid or expired authorization request.</h1>", status_code=400)
+    return HTMLResponse(_login_page(login_id))
+
+
+async def login_submit(request: Request):
+    form = await request.form()
+    login_id = str(form.get("login_id", ""))
+    password = str(form.get("password", ""))
+    if not oauth_provider or not oauth_provider._pending_valid(login_id):
+        return HTMLResponse("<h1>Invalid or expired authorization request.</h1>", status_code=400)
+    if not secrets.compare_digest(password, MCP_AUTH_PASSWORD):
+        return HTMLResponse(_login_page(login_id, "Incorrect password."), status_code=401)
+    return RedirectResponse(oauth_provider.complete_authorization(login_id), status_code=302)
+
+
+if AUTH_ENABLED:
+    mcp.custom_route("/login", methods=["GET"])(login_form)
+    mcp.custom_route("/login", methods=["POST"])(login_submit)
 
 
 # ── Daily Stats & Summary ─────────────────────────────────────────────────────

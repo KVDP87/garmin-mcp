@@ -3,6 +3,9 @@ garmin_tokens.json
 /data/
 .garminconnect/
 
+# OAuth state (registered clients + access/refresh tokens) — secrets
+oauth_state*.json
+
 # Environment / secrets
 .env
 *.env
